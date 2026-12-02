@@ -16,6 +16,28 @@ Kurage 勤怠システム。入口のタブレット/PCのブラウザで**顔�
 
 要件: PHP 7.0+ / pdo_sqlite / gd。データと証跡写真は `kkintai_data/` に保存(このフォルダごとバックアップ)。
 
+## AI（MCP）からの窓口（2026-12-03）
+
+Claude Code・Claude Desktop・Codex などの AI から、勤怠を**読むだけ**で扱えます。
+
+- **できること**：社員の一覧（顔の特徴データは渡さない）、期間の打刻、月の集計、気になる点（打刻漏れ・長い残業・遅刻）、監査ログを見る
+- **できないこと**：打刻の追加・修正・削除、顔の登録・削除。関門（`kk_can`）の `ai` は `read` だけ
+- **使い方の例**：「今月の打刻漏れと、2時間以上の残業の日を一覧にして」（給与の締めの前の確認）
+- **記録**：AI の呼び出しは監査ログに `actor=ai` で残る
+
+1. サーバー側：`kkintai_config.php` に `define('KKINTAI_API_TOKEN', '…');`（空なら閉じている）
+2. 手元の PC：`public/kkintai_mcp.php` を置いて登録する（PHP と curl が要る）
+
+```bash
+claude mcp add kkintai \
+  -e KKINTAI_URL=https://example.co.jp/kintai/kkintai.php \
+  -e KKINTAI_TOKEN=（サーバーに入れた合言葉） \
+  -e KKINTAI_AGENT=Claude \
+  -- php /path/to/kkintai_mcp.php
+```
+
+道具：`kk_employees`・`kk_punches`・`kk_month_summary`・`kk_issues`・`kk_audit`
+
 ## 開発
 
 ```

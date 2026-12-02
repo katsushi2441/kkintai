@@ -36,3 +36,10 @@ define('KKINTAI_RATE_PER_HOUR', 240);    // 同一IPの1時間あたり打刻回
 
 // ---- デモモード ----
 define('KKINTAI_DEMO', false);
+
+// ---- AI（MCP）からの窓口 ----
+// Claude などの AI が、打刻・月の集計・打刻漏れや長い残業などを「読むだけ」で見られます（README の「AI（MCP）からの窓口」）。
+// 打刻の追加・修正・削除はできません。顔の特徴データは渡しません。合言葉が空なら窓口は閉じています。
+// 作り方: php -r 'echo bin2hex(random_bytes(32));'
+define('KKINTAI_API_TOKEN', '');
+

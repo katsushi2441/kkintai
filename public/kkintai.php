@@ -110,6 +110,7 @@ class KkDenied extends Exception {}
 function kk_can($actor, $action) {
     $rules = array(
         'kiosk' => array('punch.create'),
+        'ai'    => array('read'),   // AI（MCP）は読むだけ（2026-12-03）。打刻の追加・修正・削除・顔の登録はできない
         'admin' => array('punch.create', 'punch.edit', 'punch.delete',
                          'employee.create', 'employee.edit',
                          'face.enroll', 'face.delete', 'export'),
@@ -347,6 +348,74 @@ if (isset($_GET['img'])) {
 if (isset($_GET['api'])) {
     $api = (string)$_GET['api'];
     if ($api === 'health') { kk_json_out(200, array('ok' => 1, 'app' => 'kkintai')); }
+
+    /* ---- AI（MCP）からの窓口（2026-12-03）。合言葉は KKINTAI_API_TOKEN（未定義・空なら閉じている＝404）。
+     * AI は読むだけ（関門 kk_can の 'ai' は 'read' だけ）。顔の特徴データ・写真は渡さない。呼び出しはすべて監査ログ（actor=ai）に残す。
+     * 手元の PC の kkintai_mcp.php（MCP のブリッジ）が呼ぶ。 */
+    if ($api === 'mcp') {
+        $tok = defined('KKINTAI_API_TOKEN') ? (string)KKINTAI_API_TOKEN : '';
+        if ($tok === '') { kk_json_out(404, array('ok' => false, 'error' => 'AI の窓口は閉じています（KKINTAI_API_TOKEN が空）')); }
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') { kk_json_out(405, array('ok' => false, 'error' => 'POST で呼んでください')); }
+        $ip = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '';
+        $sent = isset($_SERVER['HTTP_X_KKINTAI_TOKEN']) ? (string)$_SERVER['HTTP_X_KKINTAI_TOKEN'] : '';
+        if ($sent === '' || !hash_equals($tok, $sent)) {
+            if (!kk_rate_ok('mcpfail|' . $ip)) { kk_json_out(429, array('ok' => false, 'error' => '合言葉の間違いが続いたため、しばらく止めています')); }
+            kk_json_out(401, array('ok' => false, 'error' => '合言葉（トークン）が違います'));
+        }
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (!is_array($in)) { kk_json_out(400, array('ok' => false, 'error' => '本文は JSON で送ってください')); }
+        $cmd = (string)(isset($in['cmd']) ? $in['cmd'] : '');
+        $a = (isset($in['args']) && is_array($in['args'])) ? $in['args'] : array();
+        $agent = mb_substr(trim((string)(isset($in['agent']) ? $in['agent'] : 'AI')) ?: 'AI', 0, 40, 'UTF-8');
+        $pdo = kk_pdo();
+        $month = function () use ($a) { $m = (string)(isset($a['month']) ? $a['month'] : date('Y-m')); if (!preg_match('/^\d{4}-\d{2}$/', $m)) { throw new InvalidArgumentException('month は YYYY-MM'); } return $m; };
+        $emps = function () use ($pdo) { return $pdo->query("SELECT id, name, code, active, face_json, consented_at FROM employees ORDER BY id")->fetchAll(PDO::FETCH_ASSOC); };
+        try {
+            kk_assert('ai', 'read');
+            switch ($cmd) {
+                case 'employees':
+                    $out = array();
+                    foreach ($emps() as $r) { $f = json_decode($r['face_json'], true); $out[] = array('id' => (int)$r['id'], 'name' => $r['name'], 'code' => $r['code'], 'active' => (int)$r['active'] === 1, 'face_registered' => is_array($f) && count($f) > 0, 'consented_at' => $r['consented_at']); }
+                    $res = array('employees' => $out); $sum = count($out) . '人'; break;
+                case 'punches':
+                    $from = (string)(isset($a['from']) ? $a['from'] : date('Y-m-d')); $to = (string)(isset($a['to']) ? $a['to'] : $from);
+                    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $from) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $to)) { throw new InvalidArgumentException('from・to は YYYY-MM-DD'); }
+                    $w = 'p.pdate BETWEEN ? AND ?'; $args = array($from, $to);
+                    if (!empty($a['employee_id'])) { $w .= ' AND p.employee_id=?'; $args[] = (int)$a['employee_id']; }
+                    $st = $pdo->prepare("SELECT p.id, p.employee_id, e.name, p.type, p.ts, p.pdate, p.method, p.edited FROM punches p JOIN employees e ON e.id=p.employee_id WHERE $w ORDER BY p.ts LIMIT 2000");
+                    $st->execute($args); $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+                    foreach ($rows as &$r) { $r['type_label'] = isset($GLOBALS['KK_TYPES'][$r['type']]) ? $GLOBALS['KK_TYPES'][$r['type']] : $r['type']; $r['edited'] = (int)$r['edited'] === 1; } unset($r);
+                    $res = array('punches' => $rows); $sum = $from . '〜' . $to . ' ' . count($rows) . '件'; break;
+                case 'month_summary':
+                    $m = $month(); $out = array();
+                    foreach ($emps() as $r) { if ((int)$r['active'] !== 1) { continue; } $c = kk_month_calc($pdo, $r['id'], $m);
+                        $inc = 0; foreach ($c['days'] as $d) { if ($d['incomplete']) { $inc++; } }
+                        $out[] = array('id' => (int)$r['id'], 'name' => $r['name'], 'code' => $r['code'], 'days' => $c['day_count'], 'work' => kk_min_fmt($c['work_min']), 'overtime' => kk_min_fmt($c['overtime_min']), 'overtime_min' => $c['overtime_min'], 'late_count' => $c['late_count'], 'incomplete_days' => $inc); }
+                    $res = array('month' => $m, 'rule' => array('work_start' => KKINTAI_WORK_START, 'work_end' => KKINTAI_WORK_END, 'standard_min' => (int)KKINTAI_STANDARD_MIN), 'employees' => $out); $sum = $m . ' ' . count($out) . '人の集計'; break;
+                case 'issues':
+                    $m = $month(); $otDay = (int)(isset($a['overtime_day_min']) ? $a['overtime_day_min'] : 120); $out = array();
+                    foreach ($emps() as $r) { if ((int)$r['active'] !== 1) { continue; } $c = kk_month_calc($pdo, $r['id'], $m);
+                        foreach ($c['days'] as $d => $x) {
+                            if ($x['incomplete']) { $out[] = array('date' => $d, 'id' => (int)$r['id'], 'name' => $r['name'], 'kind' => '打刻漏れ', 'detail' => '出勤 ' . ($x['in'] ?: '—') . ' / 退勤 ' . ($x['out'] ?: '—')); }
+                            if ($x['overtime_min'] !== null && $x['overtime_min'] >= $otDay) { $out[] = array('date' => $d, 'id' => (int)$r['id'], 'name' => $r['name'], 'kind' => '長い残業', 'detail' => '残業 ' . kk_min_fmt($x['overtime_min'])); }
+                            if ($x['late']) { $out[] = array('date' => $d, 'id' => (int)$r['id'], 'name' => $r['name'], 'kind' => '遅刻', 'detail' => '出勤 ' . $x['in']); } } }
+                    usort($out, function ($p, $q) { return strcmp($p['date'], $q['date']); });
+                    $res = array('month' => $m, 'issues' => $out, 'note' => '直すのは管理者です（AI は打刻を変えられません）'); $sum = $m . ' 気になる点 ' . count($out) . '件'; break;
+                case 'audit':
+                    $lim = max(1, min(300, (int)(isset($a['limit']) ? $a['limit'] : 50)));
+                    $res = array('audit' => $pdo->query("SELECT ts, actor, action, detail FROM audit ORDER BY id DESC LIMIT $lim")->fetchAll(PDO::FETCH_ASSOC)); $sum = '監査ログ ' . count($res['audit']) . '件'; break;
+                default:
+                    throw new InvalidArgumentException('知らない操作です: ' . $cmd);
+            }
+            kk_audit('ai', 'mcp.' . $cmd, $agent . ' ' . json_encode($a, JSON_UNESCAPED_UNICODE) . ' → ' . $sum);
+            kk_json_out(200, array('ok' => true, 'result' => $res));
+        } catch (InvalidArgumentException $e) {
+            kk_audit('ai', 'mcp.' . $cmd, $agent . ' ✕ ' . $e->getMessage());
+            kk_json_out(400, array('ok' => false, 'error' => $e->getMessage()));
+        } catch (KkDenied $e) {
+            kk_json_out(403, array('ok' => false, 'error' => $e->getMessage()));
+        }
+    }
 
     if ($api === 'kiosk_state') {
         if (!kk_kiosk_ok()) { kk_json_out(401, array('error' => '端末トークンが違います')); }
