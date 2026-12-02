@@ -7,7 +7,7 @@ stamp=$(date +%Y%m%d)
 zip="outputs/kkintai-${stamp}.zip"
 rm -f "$zip"
 zip -r "$zip" \
-  public/kkintai.php public/kkintai_config.php.example \
+  public/kkintai.php public/kkintai_mcp.php public/kkintai_config.php.example \
   public/kkintai_data/.htaccess public/kkintai_assets \
   scripts/check_kkintai.php \
   README.md LICENSE \
