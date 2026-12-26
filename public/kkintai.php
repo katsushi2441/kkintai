@@ -68,8 +68,8 @@ function kk_pdo() {
     if (!is_dir(KKINTAI_DATA_DIR . '/img')) { @mkdir(KKINTAI_DATA_DIR . '/img', 0755, true); }
     $pdo = new PDO('sqlite:' . KKINTAI_DATA_DIR . '/kkintai.sqlite');
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $pdo->exec('PRAGMA busy_timeout=8000');   // 先に待ち時間を決める（同時に開いたとき、次の行で待たずに失敗するため）
     $pdo->exec('PRAGMA journal_mode=WAL');
-    $pdo->exec('PRAGMA busy_timeout=8000');
     kk_schema($pdo);
     return $pdo;
 }
@@ -96,6 +96,7 @@ function kk_schema($pdo) {
     $pdo->exec("CREATE TABLE IF NOT EXISTS audit(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS login_tries(who TEXT NOT NULL, t INTEGER NOT NULL)");
 }
 
 function kk_audit($actor, $action, $detail) {
@@ -233,6 +234,14 @@ function kk_day_calc($punches) {
         'late' => $late, 'early' => $early, 'incomplete' => $incomplete);
 }
 
+/** 集計に入れる社員。在籍の人に加えて、停止にした人もその期間(from〜to)に打刻があれば入れる(退職で停止にしても過去の月が変わらない)。 */
+function kk_emps_between($pdo, $from, $to) {
+    $st = $pdo->prepare('SELECT * FROM employees e WHERE e.active=1 OR EXISTS(SELECT 1 FROM punches p WHERE p.employee_id=e.id AND p.pdate BETWEEN ? AND ?) ORDER BY e.id');
+    $st->execute(array($from, $to));
+    return $st->fetchAll(PDO::FETCH_ASSOC);
+}
+function kk_emps_month($pdo, $month) { return kk_emps_between($pdo, $month . '-01', $month . '-31'); }
+
 /** 社員×月の集計。 */
 function kk_month_calc($pdo, $employeeId, $month) {
     $st = $pdo->prepare("SELECT * FROM punches WHERE employee_id=? AND pdate LIKE ? ORDER BY ts");
@@ -320,6 +329,25 @@ function kk_session_start() {
     if (session_status() === PHP_SESSION_NONE) { session_name('KKSESSID' . substr(kk_place_id(), 0, 12)); session_start(); kk_session_place(); }
 }
 function kk_logged_in() { kk_session_start(); return !empty($_SESSION['kk_ok']); }
+/** ログインの失敗の回数を数える。同じ接続元から15分に10回間違えたら、15分たつまで受け付けない（合言葉の総当たりを防ぐ）。 */
+define('KK_LOGIN_MAX', 10);
+define('KK_LOGIN_MIN', 15);
+function kk_login_from() { return hash('sha256', (string)(isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '')); }
+/** 数えるのと書くのを続けて行う（同時に何本も送られても上限を超えない）。合っていたら kk_login_clear で消す。 */
+function kk_login_allowed($pdo, $from, $now = null) {
+    $now = $now === null ? time() : (int)$now;
+    $pdo->exec('BEGIN IMMEDIATE');
+    try {
+        $pdo->prepare('DELETE FROM login_tries WHERE t<=?')->execute(array($now - KK_LOGIN_MIN * 60));
+        $st = $pdo->prepare('SELECT COUNT(*) FROM login_tries WHERE who=?'); $st->execute(array($from));
+        $ok = (int)$st->fetchColumn() < KK_LOGIN_MAX; $st->closeCursor();
+        if ($ok) { $pdo->prepare('INSERT INTO login_tries(who,t) VALUES(?,?)')->execute(array($from, $now)); }
+        $pdo->exec('COMMIT');
+        return $ok;
+    } catch (Exception $e) { $pdo->exec('ROLLBACK'); throw $e; }
+}
+function kk_login_clear($pdo, $from) { $pdo->prepare('DELETE FROM login_tries WHERE who=?')->execute(array($from)); }
+
 function kk_try_login($pw) {
     if (KKINTAI_PASSWORD_HASH !== '') { return password_verify($pw, KKINTAI_PASSWORD_HASH); }
     if (KKINTAI_PASSWORD !== '') { return hash_equals(KKINTAI_PASSWORD, $pw); }
@@ -398,13 +426,13 @@ if (isset($_GET['api'])) {
                     $res = array('punches' => $rows); $sum = $from . '〜' . $to . ' ' . count($rows) . '件'; break;
                 case 'month_summary':
                     $m = $month(); $out = array();
-                    foreach ($emps() as $r) { if ((int)$r['active'] !== 1) { continue; } $c = kk_month_calc($pdo, $r['id'], $m);
+                    foreach (kk_emps_month($pdo, $m) as $r) { $c = kk_month_calc($pdo, $r['id'], $m);
                         $inc = 0; foreach ($c['days'] as $d) { if ($d['incomplete']) { $inc++; } }
                         $out[] = array('id' => (int)$r['id'], 'name' => $r['name'], 'code' => $r['code'], 'days' => $c['day_count'], 'work' => kk_min_fmt($c['work_min']), 'overtime' => kk_min_fmt($c['overtime_min']), 'overtime_min' => $c['overtime_min'], 'late_count' => $c['late_count'], 'incomplete_days' => $inc); }
                     $res = array('month' => $m, 'rule' => array('work_start' => KKINTAI_WORK_START, 'work_end' => KKINTAI_WORK_END, 'standard_min' => (int)KKINTAI_STANDARD_MIN), 'employees' => $out); $sum = $m . ' ' . count($out) . '人の集計'; break;
                 case 'issues':
                     $m = $month(); $otDay = (int)(isset($a['overtime_day_min']) ? $a['overtime_day_min'] : 120); $out = array();
-                    foreach ($emps() as $r) { if ((int)$r['active'] !== 1) { continue; } $c = kk_month_calc($pdo, $r['id'], $m);
+                    foreach (kk_emps_month($pdo, $m) as $r) { $c = kk_month_calc($pdo, $r['id'], $m);
                         foreach ($c['days'] as $d => $x) {
                             if ($x['incomplete']) { $out[] = array('date' => $d, 'id' => (int)$r['id'], 'name' => $r['name'], 'kind' => '打刻漏れ', 'detail' => '出勤 ' . ($x['in'] ?: '—') . ' / 退勤 ' . ($x['out'] ?: '—')); }
                             if ($x['overtime_min'] !== null && $x['overtime_min'] >= $otDay) { $out[] = array('date' => $d, 'id' => (int)$r['id'], 'name' => $r['name'], 'kind' => '長い残業', 'detail' => '残業 ' . kk_min_fmt($x['overtime_min'])); }
@@ -617,8 +645,12 @@ h1 img{width:28px;height:28px;border-radius:50%}
 kk_session_start();
 $login_error = '';
 if (isset($_POST['kk_pw'])) {
-    if (kk_try_login((string)$_POST['kk_pw'])) { $_SESSION['kk_ok'] = 1; header('Location: ' . strtok($_SERVER['REQUEST_URI'], '?')); exit; }
-    $login_error = 'パスワードが違います';
+    $kkFrom = kk_login_from();
+    if (!kk_login_allowed(kk_pdo(), $kkFrom)) {
+        http_response_code(429);
+        $login_error = '間違いが続いたため、ログインを止めています。' . KK_LOGIN_MIN . '分ほどたってから、もう一度お試しください';
+    } elseif (kk_try_login((string)$_POST['kk_pw'])) { kk_login_clear(kk_pdo(), $kkFrom); $_SESSION['kk_ok'] = 1; header('Location: ' . strtok($_SERVER['REQUEST_URI'], '?')); exit; }
+    else { $login_error = 'パスワードが違います'; }
 }
 if (isset($_GET['logout'])) { unset($_SESSION['kk_ok']); header('Location: ' . strtok($_SERVER['REQUEST_URI'], '?')); exit; }
 
@@ -634,7 +666,7 @@ if (kk_logged_in() && isset($_GET['export']) && $_GET['export'] === 'csv') {
     echo "\xEF\xBB\xBF";
     $out = fopen('php://output', 'w');
     fputcsv($out, array('社員コード', '氏名', '日付', '出勤', '退勤', '休憩(分)', '労働(分)', '残業(分)', '遅刻', '早退', '要確認'));
-    foreach ($pdo->query("SELECT id, name, code FROM employees WHERE active=1 ORDER BY id")->fetchAll(PDO::FETCH_ASSOC) as $e) {
+    foreach (kk_emps_month($pdo, $month) as $e) {
         $m = kk_month_calc($pdo, (int)$e['id'], $month);
         foreach ($m['days'] as $d => $c) {
             fputcsv($out, array($e['code'], $e['name'], $d, $c['in'], $c['out'], $c['break_min'],
@@ -964,7 +996,7 @@ document.getElementById('capbtn').onclick = async function(){
     <a class="btn" style="text-decoration:none" href="<?php echo kk_h($SELF); ?>?export=csv&month=<?php echo kk_h($month); ?>">給与ソフト向けCSV</a>
   </form>
   <table class="list"><tr><th>氏名</th><th>出勤日数</th><th>労働時間</th><th>残業時間</th><th>遅刻</th></tr>
-  <?php foreach ($pdo->query("SELECT id, name FROM employees WHERE active=1 ORDER BY id")->fetchAll(PDO::FETCH_ASSOC) as $e):
+  <?php foreach (kk_emps_month($pdo, $month) as $e):
       $m = kk_month_calc($pdo, (int)$e['id'], $month); ?>
   <tr><td><?php echo kk_h($e['name']); ?></td><td><?php echo $m['day_count']; ?>日</td>
       <td><?php echo kk_min_fmt($m['work_min']); ?></td>

@@ -128,6 +128,22 @@ $okN = 0;
 for ($i = 0; $i < 5; $i++) { if (kk_rate_ok('203.0.113.7')) { $okN++; } }
 ok('レート制限: 上限で止まる', $okN === 3, "通過={$okN}");
 
+// ---- 停止にした社員 ----
+$pdo->exec('UPDATE employees SET active=0 WHERE id=1');
+$ids = function ($m) use ($pdo) { return array_map('intval', array_column(kk_emps_month($pdo, $m), 'id')); };
+ok('停止: 打刻のある月の集計には残る', in_array(1, $ids('2026-08'), true));
+ok('停止: 打刻のない月には出ない', !in_array(1, $ids('2031-01'), true));
+$pdo->exec('UPDATE employees SET active=1 WHERE id=1');
+
+// ---- ログインの失敗の回数 ----
+$lt = 1800000000; $n = 0;
+for ($i = 0; $i < 15; $i++) { if (kk_login_allowed($pdo, 'a', $lt + $i)) { $n++; } }
+ok('ログイン: 同じ接続元の失敗は10回で止まる', $n === 10, "通過={$n}");
+ok('ログイン: ほかの接続元は止まらない', kk_login_allowed($pdo, 'b', $lt + 20));
+ok('ログイン: 15分たつとまた受け付ける', kk_login_allowed($pdo, 'a', $lt + 920));
+kk_login_clear($pdo, 'a');
+ok('ログイン: 合っていたら数えた分を消す', (int)$pdo->query("SELECT COUNT(*) FROM login_tries WHERE who='a'")->fetchColumn() === 0);
+
 // ---- 監査 ----
 ok('監査ログが残る', (int)$pdo->query('SELECT COUNT(*) FROM audit')->fetchColumn() >= 5);
 ok('監査: kioskの打刻記録がある', (int)$pdo->query("SELECT COUNT(*) FROM audit WHERE actor='kiosk' AND action='punch.create'")->fetchColumn() >= 4);

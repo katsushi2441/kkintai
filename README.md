@@ -41,7 +41,7 @@ claude mcp add kkintai \
 ## 開発
 
 ```
-php scripts/check_kkintai.php   # 自己テスト38件(関門・顔照合・集計をカメラなしで機械検証)
+php scripts/check_kkintai.php   # 自己テスト44件(関門・顔照合・集計をカメラなしで機械検証)
 ```
 
 構築・運用の詳しい手順書(顔認証の注意点・しきい値調整・給与ソフト連携・カスタマイズ用AIプロンプト)は有償で提供しています: [Kurage App Store](https://kappstore.exbridge.jp/) / [解説と入手先](https://kurage.exbridge.jp/itemlist.php)
